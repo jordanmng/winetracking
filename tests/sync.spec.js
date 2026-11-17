@@ -36,7 +36,7 @@ test("deleting a bottle removes its row from the sheet", async ({ page }) => {
   await page.locator(".bottle-card", { hasText: "Rioja" }).click();
   await page.click("#edit-delete");
   await expect.poll(() => [...sheet.rows.keys()]).toEqual(["a"]);
-  expect(await pending(page)).toEqual({});
+  await expect.poll(() => pending(page)).toEqual({});
 });
 
 // Regression: this edit used to be replaced by the sheet's older copy, and
@@ -63,6 +63,55 @@ test("an edit made offline while a sync is running is kept", async ({ page }) =>
   await page.evaluate(() => syncNow(true));
   expect(sheet.rows.get("a").name).toBe("Barolo Riserva");
   expect((await local(page))[0].name).toBe("Barolo Riserva");
+});
+
+// Regression: imported changes to bottles already on the sheet were never
+// sent, so the next sync put the sheet's older copies back.
+test("an imported file reaches the sheet and survives the next sync", async ({ page }) => {
+  const sheet = await fakeSheet(page, [bottle("a", "Barolo")]);
+  await openApp(page, { bottles: [bottle("a", "Barolo")], sheet: true });
+  await page.evaluate(() => syncNow(true));
+
+  await page.click("#btn-settings");
+  const csv = "id,name,vintage\na,Barolo,2019\n,Rioja,2018\n";
+  await page.setInputFiles("#import-file", { name: "cellar.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+  await expect.poll(() => sheet.rows.size).toBe(2);
+  expect(sheet.rows.get("a").vintage).toBe("2019");
+
+  await page.evaluate(() => syncNow(true));
+  expect((await local(page)).find((b) => b.id === "a").vintage).toBe("2019");
+});
+
+test("changes saved offline go up by themselves when the signal returns", async ({ page }) => {
+  const sheet = await fakeSheet(page, [bottle("a", "Barolo")]);
+  await openApp(page, { bottles: [bottle("a", "Barolo")], sheet: true });
+  await page.evaluate(() => syncNow(true));
+
+  sheet.offline = true;
+  await page.locator(".bottle-card").click();
+  await page.fill("#f-name", "Barolo Riserva");
+  await page.click("#edit-save");
+  await page.waitForFunction(() => flushing === null);   // the send has failed
+  expect(await pending(page)).toEqual({ a: "upsert" });
+
+  sheet.offline = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect.poll(() => sheet.rows.get("a").name).toBe("Barolo Riserva");
+  await expect.poll(() => pending(page)).toEqual({});
+});
+
+test("saving a bottle that was deleted in the sheet says so instead of 'Updated'", async ({ page }) => {
+  const sheet = await fakeSheet(page, [bottle("a", "Barolo")]);
+  await openApp(page, { bottles: [bottle("a", "Barolo")], sheet: true });
+  await page.evaluate(() => syncNow(true));
+
+  await page.locator(".bottle-card").click();
+  sheet.rows.delete("a");                     // someone deletes the row in the sheet
+  await page.evaluate(() => syncNow(true));
+  await page.click("#edit-save");
+  await expect(page.locator("#toast")).toContainText("no longer exists");
+  expect(await local(page)).toEqual([]);
+  expect(sheet.rows.size).toBe(0);
 });
 
 test("a wrong secret is reported by Test connection", async ({ page }) => {

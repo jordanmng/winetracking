@@ -106,13 +106,26 @@ function buildForm(values) {
   for (const f of FIELDS) {
     const wrap = document.createElement("label");
     wrap.className = "field";
-    const val = values[f.key] == null ? "" : String(values[f.key]);
-    const control = f.type === "textarea"
+    let val = values[f.key] == null ? "" : String(values[f.key]);
+    let type = f.type;
+    if (type === "date" && val) {
+      // A date typed into the sheet ("9/27/2026") isn't what a date picker
+      // accepts; it would show blank and saving would then erase the date.
+      val = isoDate(val);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) type = "text";
+    }
+    const control = type === "textarea"
       ? `<textarea id="f-${f.key}">${esc(val)}</textarea>`
-      : `<input id="f-${f.key}" type="${f.type}" value="${esc(val)}" />`;
+      : `<input id="f-${f.key}" type="${type}" value="${esc(val)}" />`;
     wrap.innerHTML = `<span class="field-label">${f.label}</span>${control}`;
     form.appendChild(wrap);
   }
+}
+/** "9/27/2026" (how Sheets shows a US date) -> "2026-09-27". Anything else
+    comes back unchanged. */
+function isoDate(s) {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s.trim());
+  return m ? `${m[3]}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}` : s;
 }
 function readForm() {
   const out = {};
@@ -148,7 +161,14 @@ function saveEdit() {
   let id = null;
   if (editingId) {
     const i = list.findIndex((b) => b.id === editingId);
-    if (i >= 0) { list[i] = { ...list[i], ...data, updated_at: now }; id = editingId; }
+    if (i < 0) {
+      // A sync removed it while the form was open (it was deleted in the sheet).
+      show("list");
+      toast("That bottle no longer exists, so nothing was saved");
+      return;
+    }
+    list[i] = { ...list[i], ...data, updated_at: now };
+    id = editingId;
   } else {
     id = uid();
     list.push({ id, date_added: now, ...data, updated_at: now });
@@ -304,9 +324,12 @@ Use an empty string "" for anything not clearly legible. Do not guess or invent 
     throw new Error(msg);
   }
   const data = await res.json();
+  if (data.stop_reason === "refusal") throw new Error("the model declined to read this photo");
   const text = (data.content || []).map((c) => c.text || "").join("").trim();
-  const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
-  const parsed = JSON.parse(json);
+  let parsed;
+  try { parsed = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)); }
+  catch { throw new Error("the reply wasn't in the expected format; try the photo again"); }
+  if (!parsed || typeof parsed !== "object") throw new Error("the reply wasn't in the expected format; try the photo again");
   const clean = {};
   for (const f of wanted) if (parsed[f.key]) clean[f.key] = String(parsed[f.key]).trim();
   return clean;
@@ -447,8 +470,10 @@ async function pullSheet() {
   return { total: kept.length + unsent.length, pushed: unsent.length };
 }
 
+let lastSync = 0;
 async function syncNow(silent) {
   if (!sheetOn()) return;
+  lastSync = Date.now();
   try {
     const { failed } = await flushPending();
     // Don't pull while local edits are still unsent: the sheet would win and
@@ -470,10 +495,10 @@ async function syncNow(silent) {
   }
 }
 
-function queue(id, op) {
+function queue(id, op, send = true) {
   if (!id || !sheetOn()) return;
   setPending(id, op);
-  flushPending().then(updateSyncLine).catch(() => {});
+  if (send) flushPending().then(updateSyncLine).catch(() => {});
 }
 
 function updateSyncLine() {
@@ -572,13 +597,18 @@ async function importFile(file) {
   const now = new Date().toISOString();
   const byId = new Map(loadBottles().map((b) => [b.id, b]));
   let added = 0, updated = 0;
+  const touched = [];
   for (const b of list) {
     const id = b.id || uid();
     const prev = byId.get(id);
-    byId.set(id, { ...prev, ...b, id, date_added: b.date_added || prev?.date_added || now });
+    byId.set(id, { ...prev, ...b, id, date_added: b.date_added || prev?.date_added || now, updated_at: now });
+    touched.push(id);
     prev ? updated++ : added++;
   }
   saveBottles([...byId.values()]);
+  // Without this the next pull would put the sheet's older copies back.
+  for (const id of touched) queue(id, "upsert", false);
+  if (sheetOn()) flushPending().then(updateSyncLine).catch(() => {});
   renderList();
   toast(`Imported: ${added} new, ${updated} updated`);
   openSettings();
@@ -663,6 +693,13 @@ renderList();
 show("list");
 if (!getKey()) toast("Add your API key in Settings to read labels");
 if (sheetOn()) syncNow(true);
+// A home-screen app can stay open for days, so "on open" isn't enough: catch
+// up when the signal returns and when the app comes back to the front.
+const RESYNC_MS = 60000;
+window.addEventListener("online", () => syncNow(true));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && Date.now() - lastSync > RESYNC_MS) syncNow(true);
+});
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));

@@ -68,9 +68,11 @@ python3 -m http.server 8000
 # then open http://localhost:8000
 ```
 
-**On your phone (recommended): GitHub Pages.** Once this is pushed to a repo,
-enable Pages (Settings → Pages → Deploy from branch → `main` / root). Open the
-Pages URL in Safari → Share → **Add to Home Screen**.
+**On your phone (recommended): GitHub Pages.** Every push to `main` is tested
+and then deployed by `.github/workflows/pages.yml`. In the repo's Settings →
+Pages, set **Source** to **GitHub Actions** so that workflow is the only thing
+publishing the site. Open the Pages URL in Safari → Share → **Add to Home
+Screen**.
 
 > Note: the API call needs HTTPS (or localhost). GitHub Pages is HTTPS, so
 > it works out of the box.
