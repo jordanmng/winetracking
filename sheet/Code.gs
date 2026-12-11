@@ -15,9 +15,32 @@
  *
  * "Anyone" means anyone holding the URL can call it, which is why every
  * request must carry the secret. Keep both out of public places.
+ *
+ * Reading labels without a key on your phone (optional, once):
+ *   a. Project Settings (gear, left) > Script Properties > Add script property.
+ *        Property: ANTHROPIC_API_KEY    Value: your sk-ant-... key
+ *   b. Back in the Editor, pick checkLabelKey in the function menu and Run.
+ *      Google asks you to allow "connect to an external service"; allow it.
+ *      The log should say the key works. This call is free.
+ *   c. Deploy > Manage deployments > pencil icon > Version: New version >
+ *      Deploy. The /exec URL stays the same.
+ *   The app then sends label photos here and this script calls Claude, so
+ *   no phone needs the key. The key lives only in this script's properties,
+ *   which aren't part of the code and aren't visible to anyone you share
+ *   the spreadsheet with as a viewer or editor of cells.
  */
 
 var SECRET = "CHANGE-ME";
+
+/** Label reads allowed per day, across all your devices. A guard against a
+    runaway loop or a leaked secret, well above what a person photographs. */
+var DAILY_LABEL_LIMIT = 150;
+
+/** Models the app may ask for. Keeps a leaked secret from being used to run
+    something pricier than label reading. */
+var MODEL_OK = /^claude-(haiku|sonnet)-/;
+
+var ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 
 var HEADERS = ["id", "date_added", "name", "producer", "vintage", "vineyard",
                "varietal", "country", "abv", "price", "rating", "date",
@@ -108,7 +131,97 @@ function json_(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+/* ------------------------- label reading ------------------------- */
+
+function apiKey_() {
+  return String(PropertiesService.getScriptProperties().getProperty("ANTHROPIC_API_KEY") || "").trim();
+}
+
+/** Counts today's reads and says whether one more is allowed. */
+function takeDailySlot_() {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var today = Utilities.formatDate(new Date(), "UTC", "yyyy-MM-dd");
+    var used = props.getProperty("LABEL_COUNT_DAY") === today
+      ? Number(props.getProperty("LABEL_COUNT") || 0) : 0;
+    if (used >= DAILY_LABEL_LIMIT) return false;
+    props.setProperties({ LABEL_COUNT_DAY: today, LABEL_COUNT: String(used + 1) });
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Passes one label read to Claude with the key held here. Only the shape
+    the app sends gets through: one user message, at most two images, an
+    allowed model and a small reply size. */
+function readLabel_(req) {
+  var key = apiKey_();
+  if (!key) return { error: "No API key in the script yet: add ANTHROPIC_API_KEY under Project Settings > Script Properties", code: "no_key" };
+
+  var model = String(req.model || "");
+  if (!MODEL_OK.test(model)) return { error: "Model not allowed: " + model };
+  var content = req.content;
+  if (!Array.isArray(content) || !content.length) return { error: "Nothing to read" };
+  var images = 0;
+  for (var i = 0; i < content.length; i++) {
+    var c = content[i] || {};
+    if (c.type === "image") images++;
+    else if (c.type !== "text") return { error: "Unexpected content" };
+  }
+  if (images < 1 || images > 2) return { error: "Send one or two photos" };
+
+  if (!takeDailySlot_()) return { error: "Daily limit of " + DAILY_LABEL_LIMIT + " label reads reached; it resets at midnight UTC" };
+
+  var res = UrlFetchApp.fetch(ANTHROPIC_URL, {
+    method: "post",
+    contentType: "application/json",
+    headers: { "x-api-key": key, "anthropic-version": "2023-06-01" },
+    payload: JSON.stringify({ model: model, max_tokens: 1024, messages: [{ role: "user", content: content }] }),
+    muteHttpExceptions: true,
+  });
+  var status = res.getResponseCode();
+  var body;
+  try { body = JSON.parse(res.getContentText()); } catch (err) { body = {}; }
+  if (status !== 200) {
+    var msg = (body.error && body.error.message) || ("HTTP " + status);
+    if (status === 401) msg = "The API key in the script was rejected; check ANTHROPIC_API_KEY";
+    return { error: msg };
+  }
+  return { ok: true, message: { stop_reason: body.stop_reason, content: body.content || [] } };
+}
+
+/** Run this once from the editor after adding the key. It lists models,
+    which costs nothing, and makes Google ask for the permission to call
+    out to Anthropic. */
+function checkLabelKey() {
+  var key = apiKey_();
+  if (!key) throw new Error("Add ANTHROPIC_API_KEY under Project Settings > Script Properties first");
+  var res = UrlFetchApp.fetch("https://api.anthropic.com/v1/models", {
+    headers: { "x-api-key": key, "anthropic-version": "2023-06-01" },
+    muteHttpExceptions: true,
+  });
+  if (res.getResponseCode() !== 200) throw new Error("Key not accepted (HTTP " + res.getResponseCode() + "): " + res.getContentText());
+  Logger.log("The key works. Now deploy a new version (Deploy > Manage deployments).");
+}
+
+/* ----------------------------- entry ------------------------------ */
+
 function doPost(e) {
+  var req;
+  try {
+    if (SECRET === "CHANGE-ME") return json_({ error: "Set SECRET in the script first" });
+    req = JSON.parse(e.postData.contents);
+    if (String(req.secret) !== String(SECRET)) return json_({ error: "Bad secret" });
+    // A label read takes seconds and doesn't touch the sheet, so it runs
+    // outside the sheet lock and never holds up a sync.
+    if (req.action === "readLabel") return json_(readLabel_(req));
+  } catch (err) {
+    return json_({ error: String(err) });
+  }
+
   var lock = LockService.getScriptLock();
   try {
     lock.waitLock(20000);
@@ -116,14 +229,10 @@ function doPost(e) {
     return json_({ error: "Sheet busy, try again" });
   }
   try {
-    if (SECRET === "CHANGE-ME") return json_({ error: "Set SECRET in the script first" });
-    var req = JSON.parse(e.postData.contents);
-    if (String(req.secret) !== String(SECRET)) return json_({ error: "Bad secret" });
-
     var sh = sheet_();
     var hs = headers_(sh);
 
-    if (req.action === "ping") return json_({ ok: true, count: rows_(sh, hs).length });
+    if (req.action === "ping") return json_({ ok: true, count: rows_(sh, hs).length, labels: !!apiKey_() });
     if (req.action === "list") return json_({ ok: true, bottles: rows_(sh, hs) });
 
     if (req.action === "upsert") {

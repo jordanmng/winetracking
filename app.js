@@ -204,8 +204,8 @@ function cancelRead() {
 
 async function handleFrontPhoto(file) {
   if (!file) return;
-  if (!getKey()) {
-    toast("Add your API key in Settings first");
+  if (!getKey() && !sheetOn()) {
+    toast("Connect your sheet (or add an API key) in Settings first");
     openSettings();
     return;
   }
@@ -296,6 +296,39 @@ Use an empty string "" for anything not clearly legible. Do not guess or invent 
   }
   content.push({ type: "text", text: prompt });
 
+  const data = await askClaude(content, signal);
+  if (data.stop_reason === "refusal") throw new Error("the model declined to read this photo");
+  const text = (data.content || []).map((c) => c.text || "").join("").trim();
+  let parsed;
+  try { parsed = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)); }
+  catch { throw new Error("the reply wasn't in the expected format; try the photo again"); }
+  if (!parsed || typeof parsed !== "object") throw new Error("the reply wasn't in the expected format; try the photo again");
+  const clean = {};
+  for (const f of wanted) if (parsed[f.key]) clean[f.key] = String(parsed[f.key]).trim();
+  return clean;
+}
+
+/* With a sheet connected, the label goes to the sheet's script, which holds
+   the API key, so this device needs none. A key saved on this device is the
+   fallback while the script hasn't been given a key (or is an older copy
+   without label reading), and the only route when no sheet is connected. */
+async function askClaude(content, signal) {
+  if (sheetOn()) {
+    try {
+      const data = await sheetCall({ action: "readLabel", model: getModel(), content }, READ_TIMEOUT_MS, signal);
+      return data.message;
+    } catch (err) {
+      const scriptCantRead = err.code === "no_key" || /Unknown action/.test(err.message);
+      if (!scriptCantRead || !getKey()) {
+        if (/Unknown action/.test(err.message)) throw new Error("your sheet script is an older copy; update it from the repo to read labels");
+        throw err;
+      }
+    }
+  }
+  return askClaudeDirect(content, signal);
+}
+
+async function askClaudeDirect(content, signal) {
   const headers = {
     "content-type": "application/json",
     "x-api-key": getKey(),
@@ -323,16 +356,7 @@ Use an empty string "" for anything not clearly legible. Do not guess or invent 
     if (/workspace/i.test(msg)) msg += " \u2014 paste your Workspace ID in Settings and try again";
     throw new Error(msg);
   }
-  const data = await res.json();
-  if (data.stop_reason === "refusal") throw new Error("the model declined to read this photo");
-  const text = (data.content || []).map((c) => c.text || "").join("").trim();
-  let parsed;
-  try { parsed = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)); }
-  catch { throw new Error("the reply wasn't in the expected format; try the photo again"); }
-  if (!parsed || typeof parsed !== "object") throw new Error("the reply wasn't in the expected format; try the photo again");
-  const clean = {};
-  for (const f of wanted) if (parsed[f.key]) clean[f.key] = String(parsed[f.key]).trim();
-  return clean;
+  return res.json();
 }
 
 /* ------------------------- google sheet --------------------------- */
@@ -368,10 +392,14 @@ function clearPending(id) {
 
 // Content-Type text/plain keeps this a "simple" request, so the browser sends
 // no CORS preflight — Apps Script does not answer OPTIONS.
-async function sheetCall(payload, timeout = 20000) {
+async function sheetCall(payload, timeout = 20000, signal) {
   if (!sheetOn()) throw new Error("No sheet URL set");
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeout);
+  if (signal) {
+    if (signal.aborted) ctl.abort();
+    else signal.addEventListener("abort", () => ctl.abort(), { once: true });
+  }
   try {
     const res = await fetch(getSheetUrl(), {
       method: "POST",
@@ -382,7 +410,7 @@ async function sheetCall(payload, timeout = 20000) {
     });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
-    if (data.error) throw new Error(data.error);
+    if (data.error) throw Object.assign(new Error(data.error), { code: data.code });
     return data;
   } catch (err) {
     if (err.name === "AbortError") throw new Error("timed out");
@@ -536,7 +564,10 @@ async function testSheet() {
   try {
     const data = await sheetCall({ action: "ping" });
     out.className = "hint ok";
-    out.textContent = `Connected. The sheet holds ${data.count} bottle(s).`;
+    out.textContent = `Connected. The sheet holds ${data.count} bottle(s). ` + (
+      data.labels ? "Label reading goes through the sheet, so no API key is needed here."
+      : data.labels === false ? "The script has no API key yet, so label reading uses the key on this device."
+      : "This script is an older copy without label reading; update it from the repo.");
   } catch (err) {
     out.className = "hint err";
     out.textContent = "Couldn't reach the sheet: " + (err.message || err);
@@ -691,7 +722,7 @@ $("import-file").onchange = (e) => { if (e.target.files[0]) importFile(e.target.
 
 renderList();
 show("list");
-if (!getKey()) toast("Add your API key in Settings to read labels");
+if (!getKey() && !sheetOn()) toast("Connect your sheet in Settings to read labels");
 if (sheetOn()) syncNow(true);
 // A home-screen app can stay open for days, so "on open" isn't enough: catch
 // up when the signal returns and when the app comes back to the front.

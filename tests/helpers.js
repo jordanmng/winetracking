@@ -9,11 +9,21 @@ async function fakeSheet(page, rows = []) {
     calls: [],
     offline: false,
     listDelay: 0,
+    // How the script answers a label read: fields to return, "no_key", or
+    // "old" (a copy of the script from before label reading existed).
+    label: "no_key",
+    labelRequests: [],
   };
   await page.route("https://script.google.com/**", async (route) => {
     const req = JSON.parse(route.request().postData());
     sheet.calls.push(req.action);
     if (req.secret !== "s3cret") return route.fulfill({ json: { error: "Bad secret" } });
+    if (req.action === "readLabel") {
+      sheet.labelRequests.push(req);
+      if (sheet.label === "old") return route.fulfill({ json: { error: "Unknown action: readLabel" } });
+      if (sheet.label === "no_key") return route.fulfill({ json: { error: "No API key in the script yet", code: "no_key" } });
+      return route.fulfill({ json: { ok: true, message: { content: [{ type: "text", text: JSON.stringify(sheet.label) }] } } });
+    }
     if (req.action === "upsert") {
       if (sheet.offline) return route.abort();
       sheet.rows.set(req.bottle.id, req.bottle);
