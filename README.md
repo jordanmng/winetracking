@@ -46,17 +46,31 @@ discarded.
 carries the secret. Keep the URL and secret out of public places — they live in
 the app's settings on your phone, never in this repo.
 
-## The one setup step: an Anthropic API key
+## Reading labels: the API key lives in your sheet's script
 
-Reading labels uses the Anthropic API, which needs your own API key
-(roughly a fraction of a cent per bottle with the default Haiku model).
+Reading labels uses the Anthropic API (a fraction of a cent per bottle with
+the default Haiku model). The key is kept in the Google Sheet's Apps Script,
+not on your phone, so a new device only needs the sheet URL and secret.
 
-1. Get a key at https://console.anthropic.com/settings/keys
-2. Open the app → the gear icon (top right) → paste the key → **Save**.
+1. Get a key at https://platform.claude.com/settings/keys. Setting a monthly
+   spend limit on its workspace is worth the minute it takes.
+2. In the Apps Script editor: **Project Settings** (gear) → **Script
+   Properties** → **Add script property**: `ANTHROPIC_API_KEY` = your key.
+3. Back in **Editor**, choose `checkLabelKey` in the function menu and click
+   **Run**. Google asks for permission to "connect to an external service";
+   allow it. The log should say the key works. (Listing models is free.)
+4. **Deploy → Manage deployments** → pencil → **Version: New version** →
+   **Deploy**. The `/exec` URL doesn't change.
+5. In the app, Settings → **Test connection** should say label reading goes
+   through the sheet. Clear the API key field on your phone if one is there.
 
-The key is stored only on your device and is sent only to Anthropic's API to
-read a label. You can change the model there too (Haiku is cheapest; a Sonnet
-model is more accurate on ornate labels).
+The script only passes on what a label read looks like: one or two photos, a
+Haiku or Sonnet model, a short reply. It also stops at 150 reads a day
+(`DAILY_LABEL_LIMIT` in the script), so a leaked secret can't run up a bill.
+
+**No sheet?** Paste a key into the app's Settings instead. It's stored only on
+that device and sent straight to Anthropic. A key on the device is also the
+fallback while the script hasn't been given one.
 
 ## Run it
 
@@ -102,5 +116,5 @@ push to `main` that fails them doesn't go live.
 
 - `index.html` / `styles.css` / `app.js` — the app
 - `manifest.webmanifest` / `sw.js` / `icons/` — PWA (installable, offline shell)
-- `sheet/Code.gs` — the Apps Script that stores the catalog in your Google Sheet
+- `sheet/Code.gs` — the Apps Script that stores the catalog in your Google Sheet and reads labels with the key it holds
 - `tests/` — browser tests (`npm test`)

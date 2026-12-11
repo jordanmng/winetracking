@@ -54,17 +54,31 @@ class FakeTab {
   shown() { return this.cells.map((row) => row.map((x) => x.shown)); }
 }
 
-/** Loads sheet/Code.gs against fake tabs. Returns call(action, extra) -> reply. */
-function loadScript(tabs, secret = "s3cret") {
+/** Loads sheet/Code.gs against fake tabs. Returns call(action, extra) -> reply.
+    `props` are the script properties; `fetch(url, opts)` answers UrlFetchApp
+    with { status, body } and sees every outgoing call. */
+function loadScript(tabs, secret = "s3cret", { props = {}, fetch = () => ({ status: 500, body: {} }) } = {}) {
   let n = 0;
   const ctx = vm.createContext({
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: (k) => (k in props ? props[k] : null),
+      setProperties: (o) => Object.assign(props, o),
+    }) },
+    UrlFetchApp: { fetch: (url, opts) => {
+      const r = fetch(url, opts);
+      return { getResponseCode: () => r.status, getContentText: () => JSON.stringify(r.body) };
+    } },
+    Logger: { log() {} },
     SpreadsheetApp: { getActiveSpreadsheet: () => ({ getSheets: () => tabs }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     ContentService: {
       MimeType: { JSON: "json" },
       createTextOutput: (text) => ({ text, setMimeType() { return this; } }),
     },
-    Utilities: { getUuid: () => `0000000${++n}-aaaa-bbbb-cccc-dddddddddddd` },
+    Utilities: {
+      getUuid: () => `0000000${++n}-aaaa-bbbb-cccc-dddddddddddd`,
+      formatDate: (d) => d.toISOString().slice(0, 10),
+    },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "sheet", "Code.gs"), "utf8"), ctx);
   if (secret !== null) ctx.SECRET = secret;
